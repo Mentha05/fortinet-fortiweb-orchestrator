@@ -29,6 +29,7 @@ using Keyfactor.Logging;
 using Microsoft.Extensions.Logging;
 using Newtonsoft.Json;
 using SSHNet::Renci.SshNet;
+using System.Text.RegularExpressions;
 
 namespace Keyfactor.Extensions.Orchestrator.FortiWeb.Client
 {
@@ -147,18 +148,44 @@ namespace Keyfactor.Extensions.Orchestrator.FortiWeb.Client
                     // Connect to the SSH server
                     sshClient.Connect();
 
-                    // Execute the command
-                    var cmd = sshClient.CreateCommand("config system certificate local");
-                    string sshResult = cmd.Execute();
+                    using (var shell = sshClient.CreateShellStream("xterm", 120, 40, 1200, 800, 4096))
+                    {
+                        // Wait for initial FortiWeb CLI prompt
+                        var initialOutput = shell.Expect(new Regex(@"(?m)^[^\r\n]*#\s*$"), TimeSpan.FromSeconds(10));
 
-                    cmd = sshClient.CreateCommand("show");
-                    sshResult = cmd.Execute();
+                        if (initialOutput == null)
+                        {
+                            throw new TimeoutException("Timeout waiting for FortiWeb CLI prompt.");
+                        }
 
-                    _logger.LogTrace("Raw SSH Results" + sshResult);
+                        // Enter Local Certificate configuration
+                        shell.WriteLine("config system certificate local");
 
-                    cliCertResults = ParseCertificates(sshResult);
+                        var configOutput = shell.Expect(new Regex(@"(?m)^[^\r\n]*\(local\)\s+#\s*$"), TimeSpan.FromSeconds(10));
 
-                    _logger.LogTrace("Parsed SSH Results: " + JsonConvert.SerializeObject(cliCertResults));
+                        if (configOutput == null)
+                        {
+                            throw new TimeoutException("Failed to enter Local Certificate configuration.");
+                        }
+
+                        // Execute show in the same interactive session
+                        shell.WriteLine("show");
+
+                        var sshResult = shell.Expect(new Regex(@"(?m)^[^\r\n]*\(local\)\s+#\s*$"), TimeSpan.FromSeconds(30));
+
+                        if (sshResult == null)
+                        {
+                            throw new TimeoutException("Timeout waiting for Local Certificate output.");
+                        }
+
+                        // Log output length only; do not log private-key data
+                        _logger.LogTrace("Raw SSH Results received. Length: {0}", sshResult.Length);
+
+                        // Parse certificate information
+                        cliCertResults = ParseCertificates(sshResult);
+
+                        _logger.LogTrace("Parsed SSH Results. Certificate Count: {0}", cliCertResults?.Count ?? 0);
+                    }
 
                     // Disconnect
                     sshClient.Disconnect();
